@@ -11,16 +11,25 @@ function SubscribedEvents.SubscribeToEvents()
         end
     end
 
-    Ext.Osiris.RegisterListener("LevelGameplayStarted", 2, "before", conditionalWrapper(EHandlers.OnLevelGameplayStarted))
+    -- bg3-lint: allow BG3-OSIRIS-BEFORE -- observer only: launches a timer, reads no fact state
+    Ext.Osiris.RegisterListener(
+        "LevelGameplayStarted",
+        2,
+        "before",
+        conditionalWrapper(EHandlers.OnLevelGameplayStarted)
+    )
+    -- bg3-lint: allow BG3-OSIRIS-BEFORE -- observer only: dispatches on the timer name param
     Ext.Osiris.RegisterListener("TimerFinished", 1, "before", conditionalWrapper(EHandlers.OnTimerFinished))
 
     -- Moving/looting
+    -- bg3-lint: allow BG3-OSIRIS-BEFORE -- observer only: item moves are deferred by ticks either way
     Ext.Osiris.RegisterListener("MovedFromTo", 4, "before", conditionalWrapper(EHandlers.OnMovedFromTo))
 
     -- Item pickup
     Ext.Osiris.RegisterListener("RequestCanPickup", 3, "after", conditionalWrapper(EHandlers.OnRequestCanPickup))
     Ext.Osiris.RegisterListener("PickupFailed", 2, "after", conditionalWrapper(EHandlers.OnPickupFailed))
 
+    -- bg3-lint: allow BG3-OSIRIS-BEFORE -- observer only: checks party and enumerates inventory either way
     Ext.Osiris.RegisterListener("TeleportedToCamp", 1, "before", conditionalWrapper(EHandlers.OnTeleportedToCamp))
 
     Ext.Osiris.RegisterListener("ToInventory", 5, "after", EHandlers.OnToInventory)
