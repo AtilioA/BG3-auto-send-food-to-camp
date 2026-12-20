@@ -1,0 +1,2 @@
+types = "strict"
+checker = "luals"
