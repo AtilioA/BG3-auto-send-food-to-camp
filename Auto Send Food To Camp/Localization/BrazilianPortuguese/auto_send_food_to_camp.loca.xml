@@ -15,7 +15,6 @@
     <content contentuid="he384cca37bb44f4bbd2ceb6730550a8aa332" version="1">Se deve ignorar itens de comida curativos.</content>
     <content contentuid="h721dc4e72b244c4b97ba3ff2194325342be2" version="1">Se deve ignorar itens de comida que sejam armas.</content>
     <content contentuid="h628fed1196a8449eb2a74b8be9900766da6e" version="1">Se deve ignorar itens de uma lista de itens definida pelo usuário.</content>
-    <content contentuid="hbaf72fe47ce74f33a129c302b821fa5ccgc3" version="1">Se deve ignorar itens de comida marcados como supérfluos.</content>
     <content contentuid="h7c305c96ae4445159f959dcc0e0af6d1eef6" version="1">Ativar mod</content>
     <content contentuid="hb488d46a12c94e0685aaf402bf64a2f75df9" version="1">Debugging</content>
     <content contentuid="h25e1d32503d64b7987d351eab068c307cb3d" version="1">Nível de depuração</content>
@@ -32,7 +31,6 @@
     <content contentuid="hff9c6038f11f4c0cb5618b2cf3e76a377318" version="1">Ignorar itens curativos</content>
     <content contentuid="h8cfeed0782fe4798bcfb7c6b4e6987c599af" version="1">Ignorar armas</content>
     <content contentuid="h8efc988cea644fe7a2d460f3919b06de2c89" version="1">Ignorar itens definidos pelo usuário</content>
-    <content contentuid="h4195fb01a04a4c5796268aa8366f3ed2d763" version="1">Ignorar itens marcados como supérfluos</content>
     <content contentuid="h15ef2787ae46409fac462f8bb1e790c3f208" version="1">Gerenciamento de comida</content>
     <content contentuid="h26d03a04438e44c88aee3555f7a6c877cd4f" version="1">Configurações gerais de ignoramento</content>
     <content contentuid="hb46cd9625d9d4ceb99f401154f75d2b8434a" version="1">Lista de ignorados</content>

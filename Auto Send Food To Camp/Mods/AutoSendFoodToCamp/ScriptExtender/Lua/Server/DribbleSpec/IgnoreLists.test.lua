@@ -1,6 +1,5 @@
 -- E2E tests for the MCM ignore lists bug in FoodDelivery.IsFoodItemRetainlisted.
--- MCM.GetList returns a set of enabled template names (no .enabled field), so checking
--- list.enabled caused all four ignore lists to fail to retain enabled items.
+-- MCM.List.GetEnabled returns a set of enabled template names with no .enabled field, so checking list.enabled caused all four ignore lists to miss enabled items.
 -- Every test below is designed to fail before removing the redundant .enabled checks and pass after.
 
 local OWLBEAR_EGG_TEMPLATE = "374111f7-6756-4f5f-b6e3-e45e8d25def0"
@@ -24,8 +23,13 @@ local LIST_TO_RETAIN_KEY = {
     ignore_user_defined = "user_defined",
 }
 
----@param a string?
----@param b string?
+---@class TrackedSpawn
+---@field guid string
+---@field template string
+---@field beforeStorage integer
+
+---@param a GUIDSTRING?
+---@param b GUIDSTRING?
 ---@return boolean
 local function sameGuid(a, b)
     return a ~= nil and b ~= nil and VCHelpers.Format:Guid(a) == VCHelpers.Format:Guid(b)
@@ -33,7 +37,9 @@ end
 
 ---@return string
 local function mustHost()
-    return (assert(Osi.GetHostCharacter(), "no host character"))
+    local host = Osi.GetHostCharacter()
+    if not host then error("no host character") end
+    return tostring(host)
 end
 
 ---@return string?
@@ -44,11 +50,13 @@ end
 ---@return string?
 local function supplySack()
     local sack = CheckForCampChestSupplySack()
-    return sack and sack.Guid or nil
+    if sack then return sack.Guid end
+    return nil
 end
 
 ---@return string[]
 local function campStorageHolders()
+    ---@type string[]
     local holders = {}
     local chest = campChest()
     if chest then table.insert(holders, chest) end
@@ -61,7 +69,8 @@ end
 ---@param holder string
 ---@return integer
 local function countIn(template, holder)
-    return Osi.TemplateIsInInventory(template, holder) or 0
+    local count = Osi.TemplateIsInInventory(template, holder)
+    return math.tointeger(count) or 0
 end
 
 ---@param template string
@@ -69,9 +78,24 @@ end
 local function countInCampStorage(template)
     local total = 0
     for _, holder in ipairs(campStorageHolders()) do
-        total = total + countIn(template, holder)
+        ---@type integer
+        local nextTotal = total + countIn(template, holder)
+        total = nextTotal
     end
     return total
+end
+
+---@param guid string
+---@param holder string
+---@return boolean
+local function isInHolder(guid, holder)
+    if Osi.Exists(guid) ~= 1 then return false end
+    local itemEntity = VCHelpers.Object:GetEntity(guid)
+    local holderEntity = VCHelpers.Object:GetEntity(holder)
+    if itemEntity and holderEntity then
+        return itemEntity == holderEntity or VCHelpers.Inventory:ItemIsInInventory(itemEntity, holderEntity)
+    end
+    return false
 end
 
 ---@param template string
@@ -79,15 +103,17 @@ end
 ---@return fun(object: string, inventoryHolder: string): boolean
 local function templateAddedTo(template, holder)
     return function(object, inventoryHolder)
-        return sameGuid(inventoryHolder, holder) and sameGuid(Osi.GetTemplate(object), template)
+        local itemTemplate = Osi.GetTemplate(object)
+        if not itemTemplate then return false end
+        return sameGuid(inventoryHolder, holder) and sameGuid(tostring(itemTemplate), template)
     end
 end
 
----@param template string
+---@param entry TrackedSpawn
 ---@return fun(): boolean
-local function templateInCampStorage(template)
+local function templateStorageIncreased(entry)
     return function()
-        return countInCampStorage(template) > 0
+        return countInCampStorage(entry.template) >= entry.beforeStorage + 1
     end
 end
 
@@ -113,28 +139,12 @@ local function inCamp(character)
     return Osi.IsTagged(character, IN_CAMP_TAG) == 1
 end
 
---- Skip unless MCM, host, camp chest, and clean ownership of the given templates are ready.
+--- Skip unless MCM, host, and active camp chest are ready.
 ---@param ctx any
----@param templates string[]
-local function requirePreconditions(ctx, templates)
+local function requirePreconditions(ctx)
     if not MCM then ctx.skip("BG3MCM is not loaded") end
-    local host = Osi.GetHostCharacter()
-    if not host then ctx.skip("No host character") end
-    local chest = campChest()
-    if not chest then ctx.skip("No active camp chest") end
-
-    -- Teardown removes spawned template copies, so skip if the save already owns them.
-    local holders = { host }
-    for _, h in ipairs(campStorageHolders()) do
-        table.insert(holders, h)
-    end
-    for _, template in ipairs(templates) do
-        for _, holder in ipairs(holders) do
-            if countIn(template, holder) > 0 then
-                ctx.skip("The save already has template " .. template .. " in " .. holder)
-            end
-        end
-    end
+    if not Osi.GetHostCharacter() then ctx.skip("No host character") end
+    if not campChest() then ctx.skip("No active camp chest") end
 end
 
 --- Set MCM scalar options and restore the old values after the test.
@@ -177,46 +187,57 @@ local function pinQuestListWithOwlbearEgg(ctx)
     })
 end
 
---- Add one item of template to holder and wait for AddedTo; remove it during teardown.
+--- Spawn one item of template into holder, capture its exact GUID, and delete only that copy during teardown.
 ---@param ctx any
 ---@param template string
 ---@param holder string
----@return string
-local function addItem(ctx, template, holder)
+---@return TrackedSpawn
+local function trackSpawn(ctx, template, holder)
+    local beforeStorage = countInCampStorage(template)
+    ---@type string|nil
+    local spawnedGuid = nil
     ctx.sandbox:TrackRestore(function()
-        local host = Osi.GetHostCharacter()
-        local holders = campStorageHolders()
-        if host then table.insert(holders, host) end
-        if holder ~= host then table.insert(holders, holder) end
-        for _, h in ipairs(holders) do
-            local n = countIn(template, h)
-            if n > 0 then Osi.TemplateRemoveFrom(template, h, n) end
+        if not spawnedGuid then return end
+        if Osi.Exists(spawnedGuid) == 1 then
+            Osi.RequestDelete(spawnedGuid)
+            return
+        end
+        -- Merged into an existing stack in camp storage during delivery; remove at most 1 extra copy.
+        if countInCampStorage(template) <= beforeStorage then return end
+        for _, storageHolder in ipairs(campStorageHolders()) do
+            if countIn(template, storageHolder) > 0 then
+                Osi.TemplateRemoveFrom(template, storageHolder, 1)
+                return
+            end
         end
     end)
     Ext.OnNextTick(function()
         Osi.TemplateAddTo(template, holder, 1, 0)
     end)
+    ---@type string
     local item = ctx.waitForEvent("AddedTo", {
         timeoutTicks = WAIT.timeoutTicks,
         match = templateAddedTo(template, holder),
     })
-    return item
+    spawnedGuid = item
+    return {
+        guid = item,
+        template = template,
+        beforeStorage = beforeStorage,
+    }
 end
 
 --- Create a temporary non-party world container near the host and delete it during teardown.
 ---@param ctx any
 ---@return string
 local function spawnWorldContainer(ctx)
-    local container = assert(
-        Osi.CreateAtObject(BACKPACK_TEMPLATE, mustHost(), 0, 0, "", 1),
-        "failed to create world container"
-    )
+    local container = Osi.CreateAtObject(BACKPACK_TEMPLATE, mustHost(), 0, 0, "", 1)
+    if not container then error("failed to create world container") end
+    local containerGuid = tostring(container)
     ctx.sandbox:TrackRestore(function()
-        if Osi.Exists(container) == 1 then
-            Osi.RequestDelete(container)
-        end
+        if Osi.Exists(containerGuid) == 1 then Osi.RequestDelete(containerGuid) end
     end)
-    return container
+    return containerGuid
 end
 
 --- Advance a small number of ticks so any scheduled OnTicks delivery has time to run.
@@ -258,7 +279,7 @@ local function leaveCamp(ctx)
 end
 
 --- Pin all settings read by FoodDelivery and EventHandlers.
--- send_items_moved_automatically defaults to false so addItem setup never races the trigger under test.
+-- send_items_moved_automatically defaults to false so trackSpawn setup never races the trigger under test.
 ---@param ctx any
 ---@param extra table<string, any>?
 local function pinBaseOptions(ctx, extra)
@@ -285,101 +306,105 @@ end
 D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, function()
     D.test("keeps an Owlbear Egg in a nested backpack on camp arrival", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE, BACKPACK_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx)
         pinQuestListWithOwlbearEgg(ctx)
 
         leaveCamp(ctx)
         local host = mustHost()
-        local backpack = addItem(ctx, BACKPACK_TEMPLATE, host)
-        addItem(ctx, OWLBEAR_EGG_TEMPLATE, backpack)
-        addItem(ctx, APPLE_TEMPLATE, backpack)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
         moveParty(ctx, "TeleportedToCamp")
         -- Control apple proves camp arrival processed the nested backpack.
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countIn(APPLE_TEMPLATE, backpack)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, backpack)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, backpack.guid)).toBe(true)
     end)
 
     D.test("keeps an Owlbear Egg moved into a nested backpack by OnToInventory", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE, BACKPACK_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx, { send_items_moved_automatically = true })
         pinQuestListWithOwlbearEgg(ctx)
 
         leaveCamp(ctx)
         local host = mustHost()
-        local backpack = addItem(ctx, BACKPACK_TEMPLATE, host)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
         -- Spawning fires the real ToInventory event into the nested container.
-        addItem(ctx, OWLBEAR_EGG_TEMPLATE, backpack)
-        addItem(ctx, APPLE_TEMPLATE, backpack)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countIn(APPLE_TEMPLATE, backpack)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, backpack)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(egg.template)).toBe(egg.beforeStorage)
     end)
 
     D.test("keeps an Owlbear Egg looted into a nested backpack via OnMovedFromTo", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE, BACKPACK_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx)
         pinQuestListWithOwlbearEgg(ctx)
 
         leaveCamp(ctx)
         local host = mustHost()
         local sourceContainer = spawnWorldContainer(ctx)
-        local backpack = addItem(ctx, BACKPACK_TEMPLATE, host)
-        local egg = addItem(ctx, OWLBEAR_EGG_TEMPLATE, backpack)
-        local apple = addItem(ctx, APPLE_TEMPLATE, backpack)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
-        EHandlers.OnMovedFromTo(egg, sourceContainer, backpack, 0)
-        EHandlers.OnMovedFromTo(apple, sourceContainer, backpack, 0)
+        EHandlers.OnMovedFromTo(egg.guid, sourceContainer, backpack.guid, 0)
+        EHandlers.OnMovedFromTo(apple.guid, sourceContainer, backpack.guid, 0)
 
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countIn(APPLE_TEMPLATE, backpack)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, backpack)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(egg.template)).toBe(egg.beforeStorage)
     end)
 
     D.test("keeps a purchased Owlbear Egg when move_bought_food is enabled", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE, BACKPACK_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx, { move_bought_food = true })
         pinQuestListWithOwlbearEgg(ctx)
 
         leaveCamp(ctx)
         local host = mustHost()
         local vendorSource = spawnWorldContainer(ctx)
-        local egg = addItem(ctx, OWLBEAR_EGG_TEMPLATE, host)
-        local apple = addItem(ctx, APPLE_TEMPLATE, host)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
-        EHandlers.OnMovedFromTo(egg, vendorSource, host, 1)
-        EHandlers.OnMovedFromTo(apple, vendorSource, host, 1)
+        EHandlers.OnMovedFromTo(egg.guid, vendorSource, host, 1)
+        EHandlers.OnMovedFromTo(apple.guid, vendorSource, host, 1)
 
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countIn(APPLE_TEMPLATE, host)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(egg.template)).toBe(egg.beforeStorage)
     end)
 
     D.test("keeps an Owlbear Egg picked up via RequestCanPickup and FoodDeliveryTimer", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx)
         pinQuestListWithOwlbearEgg(ctx)
         ctx.sandbox:TrackRestore(function()
@@ -388,11 +413,12 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
 
         leaveCamp(ctx)
         local host = mustHost()
-        local egg = addItem(ctx, OWLBEAR_EGG_TEMPLATE, host)
-        local apple = addItem(ctx, APPLE_TEMPLATE, host)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
         Ext.OnNextTick(function()
-            EHandlers.OnRequestCanPickup(host, egg, 1)
+            EHandlers.OnRequestCanPickup(host, egg.guid, 1)
         end)
         ctx.waitForEvent("TimerFinished", {
             timeoutTicks = TIMER_WAIT.timeoutTicks,
@@ -402,44 +428,52 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
 
         -- Control apple proves the FoodDeliveryTimer delivery path moves non-ignored food.
         Ext.OnNextTick(function()
-            EHandlers.OnRequestCanPickup(host, apple, 2)
+            EHandlers.OnRequestCanPickup(host, apple.guid, 2)
         end)
         ctx.waitForEvent("TimerFinished", {
             timeoutTicks = TIMER_WAIT.timeoutTicks,
             match = timerIs("FoodDeliveryTimer"),
         })
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countIn(APPLE_TEMPLATE, host)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(egg.template)).toBe(egg.beforeStorage)
     end)
 
     D.test("does not count an ignored Owlbear Egg toward minimum_food_to_keep", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { OWLBEAR_EGG_TEMPLATE, APPLE_TEMPLATE })
+        requirePreconditions(ctx)
+        local host = mustHost()
+        if VCHelpers.Food:GetFoodInInventory(host, false) ~= nil then
+            ctx.skip(
+                "Host inventory already contains food; minimum_food_to_keep test requires no pre-existing food on host"
+            )
+        end
         pinBaseOptions(ctx, { minimum_food_to_keep = 1 })
         pinQuestListWithOwlbearEgg(ctx)
 
-        local host = mustHost()
-        addItem(ctx, OWLBEAR_EGG_TEMPLATE, host)
-        addItem(ctx, APPLE_TEMPLATE, host)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, host)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, host)
 
         FoodDelivery.SendInventoryFoodToChest(host)
         waitTicks(ctx, 5)
 
         -- Before the fix, the egg is counted as sendable (total=2, keep=1, send=1), sending either item.
-        D.expect(countIn(OWLBEAR_EGG_TEMPLATE, host)).toBe(1)
-        D.expect(countIn(APPLE_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(OWLBEAR_EGG_TEMPLATE)).toBe(0)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(0)
+        D.expect(Osi.Exists(egg.guid)).toBe(1)
+        D.expect(Osi.Exists(apple.guid)).toBe(1)
+        D.expect(isInHolder(egg.guid, host)).toBe(true)
+        D.expect(isInHolder(apple.guid, host)).toBe(true)
+        D.expect(countInCampStorage(egg.template)).toBe(egg.beforeStorage)
+        D.expect(countInCampStorage(apple.template)).toBe(apple.beforeStorage)
     end)
 
     D.test("keeps a healing food item when ignore_healing is enabled", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { GOODBERRY_TEMPLATE, APPLE_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx, { move_consumables = true })
         setListOption(ctx, "ignore_healing", {
             enabled = true,
@@ -449,21 +483,24 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
         })
 
         local host = mustHost()
-        addItem(ctx, GOODBERRY_TEMPLATE, host)
-        addItem(ctx, APPLE_TEMPLATE, host)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local goodberry = trackSpawn(ctx, GOODBERRY_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
         FoodDelivery.SendInventoryFoodToChest(host)
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(GOODBERRY_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(GOODBERRY_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(goodberry.guid)).toBe(1)
+        D.expect(isInHolder(goodberry.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(goodberry.template)).toBe(goodberry.beforeStorage)
     end)
 
     D.test("keeps a weapon food item when ignore_weapons is enabled", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { SALAMI_TEMPLATE, APPLE_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx)
         setListOption(ctx, "ignore_weapons", {
             enabled = true,
@@ -473,21 +510,24 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
         })
 
         local host = mustHost()
-        addItem(ctx, SALAMI_TEMPLATE, host)
-        addItem(ctx, APPLE_TEMPLATE, host)
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local salami = trackSpawn(ctx, SALAMI_TEMPLATE, backpack.guid)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
 
         FoodDelivery.SendInventoryFoodToChest(host)
-        ctx.waitUntil(templateInCampStorage(APPLE_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(1)
-        D.expect(countIn(SALAMI_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(SALAMI_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(apple.template) >= apple.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(salami.guid)).toBe(1)
+        D.expect(isInHolder(salami.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(salami.template)).toBe(salami.beforeStorage)
     end)
 
     D.test("keeps a user-defined food item saved via MCM_Setting_Saved", function(ctx)
         ctx.requireServer()
-        requirePreconditions(ctx, { APPLE_TEMPLATE, SALAMI_TEMPLATE })
+        requirePreconditions(ctx)
         pinBaseOptions(ctx)
         setListOption(ctx, "ignore_weapons", {
             enabled = false,
@@ -497,9 +537,10 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
         })
 
         local host = mustHost()
-        local apple = addItem(ctx, APPLE_TEMPLATE, host)
-        addItem(ctx, SALAMI_TEMPLATE, host)
-        local appleTemplateName = assert(VCHelpers.Format:GetTemplateName(apple), "missing apple template name")
+        local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
+        local salami = trackSpawn(ctx, SALAMI_TEMPLATE, backpack.guid)
+        local appleTemplateName = assert(VCHelpers.Format:GetTemplateName(apple.guid), "missing apple template name")
         setListOption(ctx, "ignore_user_defined", {
             enabled = true,
             elements = {
@@ -508,11 +549,13 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
         })
 
         FoodDelivery.SendInventoryFoodToChest(host)
-        ctx.waitUntil(templateInCampStorage(SALAMI_TEMPLATE), WAIT)
+        ctx.waitUntil(templateStorageIncreased(salami), WAIT)
         waitTicks(ctx, 5)
 
-        D.expect(countInCampStorage(SALAMI_TEMPLATE)).toBe(1)
-        D.expect(countIn(APPLE_TEMPLATE, host)).toBe(1)
-        D.expect(countInCampStorage(APPLE_TEMPLATE)).toBe(0)
+        D.expect(isInHolder(salami.guid, backpack.guid)).toBe(false)
+        D.expect(countInCampStorage(salami.template) >= salami.beforeStorage + 1).toBe(true)
+        D.expect(Osi.Exists(apple.guid)).toBe(1)
+        D.expect(isInHolder(apple.guid, backpack.guid)).toBe(true)
+        D.expect(countInCampStorage(apple.template)).toBe(apple.beforeStorage)
     end)
 end)
