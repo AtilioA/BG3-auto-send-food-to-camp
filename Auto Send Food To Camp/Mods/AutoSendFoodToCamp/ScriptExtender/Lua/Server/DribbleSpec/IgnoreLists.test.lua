@@ -335,10 +335,16 @@ D.describe("ASFTC ignore lists", { tags = { "e2e", "server", "destructive" } }, 
 
         leaveCamp(ctx)
         local host = mustHost()
+        local sourceContainer = spawnWorldContainer(ctx)
         local backpack = trackSpawn(ctx, BACKPACK_TEMPLATE, host)
-        -- Spawning fires the real ToInventory event into the nested container.
-        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, backpack.guid)
-        local apple = trackSpawn(ctx, APPLE_TEMPLATE, backpack.guid)
+        local egg = trackSpawn(ctx, OWLBEAR_EGG_TEMPLATE, sourceContainer)
+        local apple = trackSpawn(ctx, APPLE_TEMPLATE, sourceContainer)
+
+        -- TemplateAddTo does not fire the ToInventory hook; call Osi.ToInventory directly.
+        Ext.OnNextTick(function()
+            Osi.ToInventory(egg.guid, backpack.guid, 1, 0, 0)
+            Osi.ToInventory(apple.guid, backpack.guid, 1, 0, 0)
+        end)
 
         ctx.waitUntil(templateStorageIncreased(apple), WAIT)
         waitTicks(ctx, 5)
